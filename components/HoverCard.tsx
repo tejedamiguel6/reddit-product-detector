@@ -5,6 +5,10 @@
  * thinks (consensus bar, tally and a quote from another comment), and two
  * quiet search links. The picture is optional: without one the card shows a
  * monogram tile straight away, so it never looks broken or makes you wait.
+ *
+ * Keyboard: opened from a highlighted name with Enter or Space, the card
+ * takes focus. Tab moves through its links; Escape, or tabbing past either
+ * end, closes it and puts focus back on the name.
  */
 
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -32,6 +36,10 @@ interface HoverCardProps {
   threadProduct?: ThreadProduct | null;
   /** The comment being hovered, so the quote can come from a different one */
   commentElement?: Element | null;
+  /** Opened with the keyboard: move focus into the card */
+  autoFocus?: boolean;
+  /** Ask to close; `returnFocus` puts focus back on the highlighted name */
+  onClose?: (returnFocus: boolean) => void;
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
 }
@@ -67,6 +75,8 @@ export function HoverCard({
   sentiment,
   threadProduct,
   commentElement,
+  autoFocus,
+  onClose,
   onMouseEnter,
   onMouseLeave,
 }: HoverCardProps) {
@@ -127,6 +137,34 @@ export function HoverCard({
     setTop(Math.max(GAP, Math.min(next, window.innerHeight - height - GAP)));
   }, [anchor, threadProduct, productText]);
 
+  // Take focus once the card is placed (it is hidden, and so unfocusable,
+  // until then). preventScroll: scrolling would close the card.
+  const placed = top !== null;
+  useEffect(() => {
+    if (autoFocus && placed) cardRef.current?.focus({ preventScroll: true });
+  }, [autoFocus, placed, anchor]);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      onClose?.(true);
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const card = cardRef.current;
+    if (!card) return;
+    const stops = card.querySelectorAll<HTMLElement>('a[href], button');
+    const active = (card.getRootNode() as Document | ShadowRoot).activeElement;
+    const leavingBackward = event.shiftKey && (active === card || active === stops[0]);
+    const leavingForward = !event.shiftKey && (stops.length === 0 || active === stops[stops.length - 1]);
+    if (leavingBackward || leavingForward) {
+      // The card sits at the end of the document, far from the name it
+      // belongs to. Hand focus back so Tab continues from the name.
+      event.preventDefault();
+      onClose?.(true);
+    }
+  };
+
   if (!portalTarget) return null;
 
   const left = Math.min(Math.max(GAP, anchor.left), window.innerWidth - CARD_WIDTH - GAP);
@@ -155,7 +193,11 @@ export function HoverCard({
     <div
       ref={cardRef}
       className="pd pd-card"
+      role="dialog"
+      aria-label={`${productText}: product details`}
+      tabIndex={-1}
       style={{ left, top: top ?? anchor.bottom + GAP, visibility: top === null ? 'hidden' : 'visible' }}
+      onKeyDown={handleKeyDown}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >

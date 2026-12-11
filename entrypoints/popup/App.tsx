@@ -10,10 +10,15 @@ import {
 import { BUY_ME_A_COFFEE_URL } from '@/utils/affiliate';
 import {
   requestSiteAccess,
-  registerSiteScript,
   unregisterSiteScript,
   releaseSiteAccess,
 } from '@/utils/dynamic-sites';
+import { markSitePending, clearSitePending } from '@/utils/site-activation';
+import { describeProblem, type DetectionProblem } from '@/utils/providers/errors';
+import { DEFAULT_MODELS } from '@/utils/providers/byok';
+
+/** How long a detection failure stays worth showing in the popup */
+const PROBLEM_MAX_AGE_MS = 60 * 60 * 1000;
 
 type ProviderStatus = {
   available: boolean;
@@ -52,6 +57,8 @@ export function App() {
   const [serperKey, setSerperKey] = useState('');
   const [serperSaved, setSerperSaved] = useState(false);
   const [pageSummary, setPageSummary] = useState<PageSummary | null>(null);
+  // The most recent detection failure (bad key, no credit, rate limit...)
+  const [lastProblem, setLastProblem] = useState<DetectionProblem | null>(null);
 
   useEffect(() => {
     async function load() {
@@ -106,11 +113,32 @@ export function App() {
         } catch (err) {
           console.warn('[Popup] Could not load config:', err);
         }
+
+        // The last detection failure, recorded by the background worker
+        try {
+          const stored = (await browser.storage.session.get('lastDetectionProblem')) as {
+            lastDetectionProblem?: DetectionProblem & { at?: number };
+          };
+          const recorded = stored.lastDetectionProblem;
+          if (recorded && Date.now() - (recorded.at ?? 0) < PROBLEM_MAX_AGE_MS) {
+            setLastProblem(recorded);
+          }
+        } catch {
+          // No session storage: the page itself still shows the problem
+        }
       } finally {
         setLoading(false);
       }
     }
     load();
+
+    // The background finishes "add site" after a permission prompt, and
+    // other windows can change the list too: keep this one in step.
+    const onStorageChanged = (changes: Record<string, unknown>, area: string) => {
+      if (area === 'sync' && 'sites' in changes) getSites().then(setSites).catch(() => {});
+    };
+    browser.storage.onChanged.addListener(onStorageChanged);
+    return () => browser.storage.onChanged.removeListener(onStorageChanged);
   }, []);
 
   // ─── Provider actions ──────────────────────────────────
@@ -123,6 +151,7 @@ export function App() {
     if (result?.active) {
       setActiveProvider(result.active);
     }
+    setLastProblem(null); // about the previous provider
   };
 
   const handleSaveBYOK = async () => {
@@ -149,6 +178,7 @@ export function App() {
       setStatuses(statusResult.statuses || {});
     }
 
+    setLastProblem(null); // about the previous key or model
     setBYOKSaved(true);
     setTimeout(() => setBYOKSaved(false), 2000);
   };
@@ -181,10 +211,12 @@ export function App() {
 
   // ─── Site actions ──────────────────────────────────────
 
+  // Pages follow the site list in storage on their own (see
+  // entrypoints/content.tsx), so nothing here has to message any tab.
+
   const handleToggleSite = async (hostname: string) => {
     const updated = await toggleSite(hostname);
     setSites(updated);
-    notifyTabs();
   };
 
   /** Hostnames covered by the manifest's default host permissions */
@@ -196,15 +228,32 @@ export function App() {
     hostname.endsWith('.producthunt.com');
 
   /**
-   * For non-default sites: ask the user to grant access to that specific
-   * origin (Chrome shows a one-time prompt) and register the content script.
-   * Returns false if the user declined.
+   * Add a site and switch it on. Returns false if the user declined access.
+   *
+   * For a non-default site Chrome shows a one-time permission prompt, and
+   * that prompt can close this popup before the code after it runs. So the
+   * request is recorded first, and the background worker saves the site and
+   * registers its script when Chrome reports the grant
+   * (utils/site-activation.ts). If the popup survives, it asks the
+   * background for the same thing; doing it twice is harmless.
    */
-  const ensureSiteAccess = async (hostname: string): Promise<boolean> => {
-    if (isDefaultSite(hostname)) return true;
+  const addAndEnableSite = async (hostname: string): Promise<boolean> => {
+    if (isDefaultSite(hostname)) {
+      setSites(await addSite(hostname));
+      return true;
+    }
+
+    // Not awaited: the prompt must open inside this click
+    const recorded = markSitePending(hostname).catch(() => {});
     const granted = await requestSiteAccess(hostname);
-    if (!granted) return false;
-    await registerSiteScript(hostname);
+    await recorded;
+    if (!granted) {
+      await clearSitePending(hostname);
+      return false;
+    }
+
+    await browser.runtime.sendMessage({ type: 'FINISH_ADD_SITE', hostname });
+    setSites(await getSites());
     return true;
   };
 
@@ -215,20 +264,12 @@ export function App() {
     hostname = hostname.replace(/^https?:\/\//, '');
     hostname = hostname.split('/')[0];
 
-    if (!(await ensureSiteAccess(hostname))) return;
-
-    const updated = await addSite(hostname);
-    setSites(updated);
-    setNewSite('');
-    notifyTabs();
+    if (await addAndEnableSite(hostname)) setNewSite('');
   };
 
   const handleAddCurrentSite = async () => {
     if (!currentHostname) return;
-    if (!(await ensureSiteAccess(currentHostname))) return;
-    const updated = await addSite(currentHostname);
-    setSites(updated);
-    notifyTabs();
+    await addAndEnableSite(currentHostname);
   };
 
   const handleRemoveSite = async (hostname: string) => {
@@ -238,17 +279,6 @@ export function App() {
       await unregisterSiteScript(hostname);
       await releaseSiteAccess(hostname);
     }
-    notifyTabs();
-  };
-
-  const notifyTabs = () => {
-    browser.tabs.query({}).then(tabs => {
-      for (const tab of tabs) {
-        if (tab.id) {
-          browser.tabs.sendMessage(tab.id, { type: 'SITES_UPDATED' }).catch(() => {});
-        }
-      }
-    });
   };
 
   const isCurrentSiteAdded = currentHostname
@@ -298,6 +328,13 @@ export function App() {
         title: 'Needs a one-time setup',
         detail: "The AI that reads comments isn't ready yet.",
         needsSetup: true,
+      };
+    }
+    if (lastProblem && lastProblem.code !== 'no_provider') {
+      return {
+        dot: 'dot-unavailable',
+        title: "Couldn't read comments",
+        detail: describeProblem(lastProblem),
       };
     }
     const site = currentHostname ? sites.find((s) => s.hostname === currentHostname) : undefined;
@@ -354,7 +391,7 @@ export function App() {
       {(() => {
         const status = getPageStatus();
         return (
-          <div className="status-card">
+          <div className="status-card" role="status">
             <span className={`status-dot ${status.dot}`} />
             <div>
               <div className="status-title">{status.title}</div>
@@ -458,7 +495,8 @@ export function App() {
                 className="byok-input"
                 value={byokModel}
                 onChange={(e) => setBYOKModel(e.target.value)}
-                placeholder="Model (optional)"
+                placeholder={`Model (default: ${DEFAULT_MODELS[byokProvider]})`}
+                aria-label="Model name (optional)"
               />
               <button
                 className="btn-save-byok"

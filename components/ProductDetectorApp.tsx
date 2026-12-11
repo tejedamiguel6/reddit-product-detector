@@ -4,11 +4,16 @@ import type { ContentScriptContext } from 'wxt/utils/content-script-context';
 import { observeContent } from '@/utils/comment-observer';
 import {
   detectProducts,
+  DetectionError,
   isAlreadyProcessed,
   markAsProcessed,
-  onNoProvider,
+  unmarkAsProcessed,
+  onDetectionProblem,
+  resumeDetection,
   type ProductMatch,
 } from '@/utils/product-detector';
+import { isSelfHealing, type DetectionProblem } from '@/utils/providers/errors';
+import { ProblemNotice } from './ProblemNotice';
 import { HoverCard, type HoverAnchor } from './HoverCard';
 import { injectHighlightStyles, setHighlightTheme } from '@/utils/highlight-styles';
 import { watchPageTheme } from '@/utils/page-theme';
@@ -39,6 +44,10 @@ interface HoverState {
   anchor: HoverAnchor;
   /** The comment the hovered name sits in */
   commentElement: Element | null;
+  /** The highlighted name itself, to hand keyboard focus back to */
+  source: HTMLElement;
+  /** Opened with the keyboard: focus moves into the card */
+  viaKeyboard: boolean;
 }
 
 export interface ScanProgress {
@@ -53,6 +62,21 @@ const SCAN_GROUP_SIZE = 6;
 // Pause before a card opens, so sweeping the mouse across a paragraph
 // doesn't fire a card for every name on the way.
 const HOVER_OPEN_DELAY_MS = 140;
+
+// After a failure that can clear up by itself (rate limit, timeout, model
+// still downloading), try again after this long, doubling up to the cap.
+const RETRY_DELAY_MS = 30_000;
+const RETRY_DELAY_MAX_MS = 5 * 60_000;
+// How many unread comments "Try again" sends straight away, whether or not
+// they are on screen, so the click always gets an answer.
+const RETRY_PROBE_SIZE = 4;
+
+/** What a screen reader says about a highlighted name */
+const SENTIMENT_SPOKEN: Record<Sentiment, string> = {
+  positive: 'recommended in this comment',
+  negative: 'warned against in this comment',
+  neutral: 'mentioned in this comment',
+};
 
 export function ProductDetectorApp({ ctx, siteConfig }: Props) {
   const [hoverState, setHoverState] = useState<HoverState | null>(null);
@@ -117,8 +141,11 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
   useEffect(() => {
     let lastPath = window.location.pathname;
     let timer: number | undefined;
+    // The listener lives as long as the content script, which can outlive
+    // this component (the site can be switched off and on again).
+    let disposed = false;
     ctx.addEventListener(window, 'wxt:locationchange', () => {
-      if (window.location.pathname === lastPath) return;
+      if (disposed || window.location.pathname === lastPath) return;
       lastPath = window.location.pathname;
       setHoverState(null);
       if (scanRunRef.current) scanRunRef.current.cancelled = true;
@@ -126,25 +153,59 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
       window.clearTimeout(timer);
       timer = window.setTimeout(rebuildSummary, 1500);
     });
-    return () => window.clearTimeout(timer);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
   }, [ctx, rebuildSummary]);
 
   const hoverTimeoutRef = useRef<number | null>(null);
   const hoverOpenRef = useRef<number | undefined>(undefined);
   const hoverVisibleRef = useRef(false);
   hoverVisibleRef.current = hoverState !== null;
+  const hoverRef = useRef<HoverState | null>(null);
+  hoverRef.current = hoverState;
+
+  /**
+   * Close the card. With `returnFocus`, keyboard focus goes back to the
+   * highlighted name, so Tab carries on from where the reader was.
+   */
+  const closeHover = useCallback((returnFocus: boolean) => {
+    const current = hoverRef.current;
+    setHoverState(null);
+    if (returnFocus && current?.source.isConnected) {
+      current.source.focus({ preventScroll: true });
+    }
+  }, []);
 
   // The card is pinned to the viewport, so it would drift away from its
   // name while scrolling. Close it instead.
   useEffect(() => {
     if (!hoverState) return;
-    const close = () => setHoverState(null);
+    const close = () => closeHover(hoverRef.current?.viaKeyboard ?? false);
     window.addEventListener('scroll', close, { passive: true, capture: true });
     return () => window.removeEventListener('scroll', close, { capture: true });
-  }, [hoverState !== null]);
+  }, [hoverState !== null, closeHover]);
+
+  // Tell assistive technology which name's card is open
+  const hoverSource = hoverState?.source;
+  useEffect(() => {
+    if (!hoverSource) return;
+    hoverSource.setAttribute('aria-expanded', 'true');
+    return () => hoverSource.setAttribute('aria-expanded', 'false');
+  }, [hoverSource]);
+
   const processingRef = useRef<Set<Element>>(new Set());
   const intersectionObserverRef = useRef<IntersectionObserver | null>(null);
+  // Comments found but not analysed yet. Includes the ones in failedRef.
   const pendingElementsRef = useRef<Set<Element>>(new Set());
+  // Comments the AI could not analyse (provider error). They stay unread
+  // and are not watched for scrolling, so a failing provider is not called
+  // again for every comment that comes into view.
+  const failedRef = useRef<Set<Element>>(new Set());
+  // The current provider problem, or null when detection is working
+  const [problem, setProblem] = useState<DetectionProblem | null>(null);
+  const retryDelayRef = useRef(RETRY_DELAY_MS);
 
   // Clear hover with a small delay (allows moving to the card)
   const clearHoverWithDelay = useCallback(() => {
@@ -200,23 +261,61 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
           span.dataset.productCategory = match.category;
         }
 
+        // Keyboard and screen-reader access: the name is a button that
+        // opens its card. The underline style alone carries the sentiment
+        // for sighted readers, so say it in words here.
+        span.tabIndex = 0;
+        span.setAttribute('role', 'button');
+        span.setAttribute('aria-haspopup', 'dialog');
+        span.setAttribute('aria-expanded', 'false');
+        span.setAttribute(
+          'aria-label',
+          `${match.name}, ${SENTIMENT_SPOKEN[match.sentiment ?? 'neutral']}. Show product details`
+        );
+
+        const show = (viaKeyboard: boolean) => {
+          const rect = span.getBoundingClientRect();
+          setHoverState({
+            productText: match.name,
+            category: match.category,
+            sentiment: match.sentiment,
+            anchor: { left: rect.left, top: rect.top, bottom: rect.bottom },
+            commentElement: span.closest('[data-rpd-scanned]'),
+            source: span,
+            viaKeyboard,
+          });
+        };
+
+        const showFromKeyboard = () => {
+          window.clearTimeout(hoverOpenRef.current);
+          cancelClearHover();
+          show(true);
+        };
+
         // Add hover listeners
         span.addEventListener('mouseenter', () => {
           cancelClearHover();
-          const show = () => {
-            const rect = span.getBoundingClientRect();
-            setHoverState({
-              productText: match.name,
-              category: match.category,
-              sentiment: match.sentiment,
-              anchor: { left: rect.left, top: rect.top, bottom: rect.bottom },
-              commentElement: span.closest('[data-rpd-scanned]'),
-            });
-          };
           window.clearTimeout(hoverOpenRef.current);
           // Already showing a card: switch straight away. Otherwise wait a beat.
-          if (hoverVisibleRef.current) show();
-          else hoverOpenRef.current = window.setTimeout(show, HOVER_OPEN_DELAY_MS);
+          if (hoverVisibleRef.current) show(false);
+          else hoverOpenRef.current = window.setTimeout(() => show(false), HOVER_OPEN_DELAY_MS);
+        });
+
+        span.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            // Keep the host site's own shortcuts from firing as well
+            event.preventDefault();
+            event.stopPropagation();
+            showFromKeyboard();
+          } else if (event.key === 'Escape' && hoverRef.current?.source === span) {
+            event.stopPropagation();
+            closeHover(false);
+          }
+        });
+
+        // Screen readers activate a button with a synthetic click (detail 0)
+        span.addEventListener('click', (event) => {
+          if (event.detail === 0) showFromKeyboard();
         });
 
         span.addEventListener('mouseleave', () => {
@@ -236,7 +335,7 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
       // Replace the text node
       textNode.parentNode?.replaceChild(fragment, textNode);
     },
-    [cancelClearHover, clearHoverWithDelay]
+    [cancelClearHover, clearHoverWithDelay, closeHover]
   );
 
   /**
@@ -313,7 +412,18 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
           }
         }
       } catch (error) {
-        console.error('[Product Detector] Error processing content:', error);
+        if (error instanceof DetectionError) {
+          // The AI could not analyse it, which is not the same as "no
+          // products": leave the comment unread so it is tried again.
+          unmarkAsProcessed(element);
+          if (element.isConnected) {
+            failedRef.current.add(element);
+            pendingElementsRef.current.add(element);
+            setPendingCount(pendingElementsRef.current.size);
+          }
+        } else {
+          console.error('[Product Detector] Error processing content:', error);
+        }
       } finally {
         processingRef.current.delete(element);
       }
@@ -351,6 +461,8 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
     if (scanRunRef.current) return;
     const run = { cancelled: false };
     scanRunRef.current = run;
+    // Asking to read the rest is also asking to try again after a failure
+    resumeDetection();
 
     const pending = pendingElementsRef.current;
     const elements = [...pending].filter((el) => el.isConnected);
@@ -361,6 +473,7 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
       for (const element of group) {
         intersectionObserverRef.current?.unobserve(element);
         pending.delete(element);
+        failedRef.current.delete(element);
       }
       await Promise.all(group.map(processContent));
       if (!run.cancelled) {
@@ -379,8 +492,82 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
     setScan(null);
   }, []);
 
-  // Stop reading ahead if the AI turns out not to be set up
-  useEffect(() => onNoProvider(cancelScan), [cancelScan]);
+  // Follow the state of detection. Any failure stops reading ahead: the
+  // remaining comments would only fail the same way.
+  useEffect(() => {
+    resumeDetection(); // a fresh start when the site is switched back on
+    return onDetectionProblem((next) => {
+      setProblem(next);
+      if (next) cancelScan();
+    });
+  }, [cancelScan]);
+
+  /**
+   * Try the comments that could not be analysed again. A few go to the AI
+   * straight away, so there is an answer even if none is on screen; the rest
+   * are picked up as they scroll into view.
+   */
+  const retryFailed = useCallback(() => {
+    resumeDetection();
+    const observer = intersectionObserverRef.current;
+    const waiting = [...failedRef.current].filter((el) => el.isConnected);
+    for (const el of failedRef.current) {
+      if (!el.isConnected) pendingElementsRef.current.delete(el);
+    }
+    failedRef.current.clear();
+
+    if (waiting.length === 0) {
+      // Nothing left to retry (the thread was navigated away from)
+      setProblem(null);
+    }
+    waiting.forEach((el, i) => {
+      if (i < RETRY_PROBE_SIZE) {
+        pendingElementsRef.current.delete(el);
+        processContent(el);
+      } else {
+        observer?.observe(el);
+      }
+    });
+    setPendingCount(pendingElementsRef.current.size);
+  }, [processContent]);
+
+  // While there is a problem, try again when something suggests it may be
+  // fixed: the settings changed, the reader came back to this tab (perhaps
+  // from fixing it), or, for problems that pass on their own, time went by.
+  useEffect(() => {
+    if (!problem) {
+      retryDelayRef.current = RETRY_DELAY_MS;
+      return;
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') retryFailed();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const onStorage = (changes: Record<string, unknown>, area: string) => {
+      if (area === 'local' && ('byokConfig' in changes || 'preferredProvider' in changes)) {
+        retryFailed();
+      }
+    };
+    browser.storage.onChanged.addListener(onStorage);
+
+    let timer: number | undefined;
+    if (isSelfHealing(problem.code)) {
+      const delay = retryDelayRef.current;
+      retryDelayRef.current = Math.min(delay * 2, RETRY_DELAY_MAX_MS);
+      timer = window.setTimeout(() => {
+        // A hidden tab waits for the reader to come back instead
+        if (document.visibilityState === 'visible') retryFailed();
+      }, delay);
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      browser.storage.onChanged.removeListener(onStorage);
+      window.clearTimeout(timer);
+    };
+  }, [problem, retryFailed]);
 
   // Let the toolbar popup show what was found on this page
   useEffect(() => {
@@ -466,6 +653,7 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
     <>
       <style>{UI_CSS}</style>
       <SetupNudge />
+      <ProblemNotice problem={problem} onRetry={retryFailed} />
       {hoverState && (
         <HoverCard
           anchor={hoverState.anchor}
@@ -474,6 +662,8 @@ export function ProductDetectorApp({ ctx, siteConfig }: Props) {
           sentiment={hoverState.sentiment}
           threadProduct={findThreadProduct(threadProducts, hoverState.productText)}
           commentElement={hoverState.commentElement}
+          autoFocus={hoverState.viaKeyboard}
+          onClose={closeHover}
           onMouseEnter={cancelClearHover}
           onMouseLeave={clearHoverWithDelay}
         />

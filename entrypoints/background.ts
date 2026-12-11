@@ -4,26 +4,52 @@ import { ChromeAIProvider } from '@/utils/providers/chrome-ai';
 import { BYOKProvider } from '@/utils/providers/byok';
 import { fetchProductInfo } from '@/utils/product-image-search';
 import { hashText, cacheGet, cacheSet } from '@/utils/detection-cache';
+import { completePendingSites, finishAddSite } from '@/utils/site-activation';
 import type { DetectedProduct, BatchDetectionResult } from '@/utils/providers/types';
+import type { DetectionErrorCode, DetectionProblem } from '@/utils/providers/errors';
 
 const chromeAIProvider = new ChromeAIProvider();
 const providerManager = new ProviderManager();
 providerManager.register(chromeAIProvider);
 providerManager.register(new BYOKProvider());
 
+/** What the content script gets back for a batch */
+interface BatchReply {
+  results: DetectedProduct[][];
+  /**
+   * Per input text: true when it could not be analysed. Its entry in
+   * `results` is padding, not "no products", and the page will ask again.
+   */
+  failed: boolean[];
+  error?: string;
+  errorCode?: DetectionErrorCode;
+  errorVendor?: string;
+  cacheHits: number;
+}
+
+const LAST_PROBLEM_KEY = 'lastDetectionProblem';
+// null = unknown (the worker just started), so the first success clears it
+let problemOnRecord: boolean | null = null;
+
+/**
+ * Keep the most recent failure where the popup can show it. Session storage:
+ * it is about what is happening now, and should not outlive the browser.
+ */
+function recordProblem(problem: (DetectionProblem & { at: number }) | null): void {
+  if (problem === null && problemOnRecord === false) return;
+  problemOnRecord = problem !== null;
+  const write = problem
+    ? browser.storage.session.set({ [LAST_PROBLEM_KEY]: problem })
+    : browser.storage.session.remove(LAST_PROBLEM_KEY);
+  write.catch(() => {});
+}
+
 /**
  * Detect products in a batch of texts, with persistent caching.
  * Cached comments cost nothing; only misses go to the model (in one
  * call per provider-sized chunk).
  */
-async function detectBatchWithCache(
-  texts: string[]
-): Promise<{
-  results: DetectedProduct[][];
-  error?: string;
-  errorCode?: 'no_provider';
-  cacheHits: number;
-}> {
+async function detectBatchWithCache(texts: string[]): Promise<BatchReply> {
   const hashes = await Promise.all(texts.map(hashText));
   const cached = await Promise.all(hashes.map((h) => cacheGet(h)));
 
@@ -38,25 +64,41 @@ async function detectBatchWithCache(
       missIndices.map((i) => texts[i])
     );
   }
+  // How many of the misses got a real answer. Everything after that is
+  // padding from a failed call: never cached, and reported as failed.
+  const answered = detection.error ? detection.completed ?? 0 : missIndices.length;
 
   const results: DetectedProduct[][] = texts.map(() => []);
-  for (let i = 0; i < texts.length; i++) {
-    const missPos = missIndices.indexOf(i);
-    if (missPos === -1) {
-      results[i] = cached[i]!;
-    } else {
+  const failed: boolean[] = texts.map(() => false);
+  missIndices.forEach((i, missPos) => {
+    if (missPos < answered) {
       results[i] = detection.results[missPos] ?? [];
-      // Only cache results from successful runs — never cache failures
-      if (!detection.error) {
-        cacheSet(hashes[i], results[i]);
-      }
+      cacheSet(hashes[i], results[i]);
+    } else {
+      failed[i] = true;
     }
+  });
+  for (let i = 0; i < texts.length; i++) {
+    if (cached[i] !== undefined) results[i] = cached[i]!;
+  }
+
+  if (detection.error) {
+    recordProblem({
+      code: detection.errorCode ?? 'unknown',
+      vendor: detection.errorVendor,
+      detail: detection.error,
+      at: Date.now(),
+    });
+  } else if (missIndices.length > 0) {
+    recordProblem(null);
   }
 
   return {
     results,
+    failed,
     error: detection.error,
-    errorCode: detection.errorCode,
+    errorCode: detection.error ? detection.errorCode ?? 'unknown' : undefined,
+    errorVendor: detection.errorVendor,
     cacheHits: texts.length - missIndices.length,
   };
 }
@@ -93,10 +135,14 @@ export default defineBackground(() => {
         })
         .catch((err) => {
           console.error('[Provider] Batch detection error:', err);
+          const texts = message.texts as string[];
           sendResponse({
-            results: (message.texts as string[]).map(() => []),
-            error: err.message,
-          });
+            results: texts.map(() => []),
+            failed: texts.map(() => true),
+            error: err instanceof Error ? err.message : String(err),
+            errorCode: 'unknown',
+            cacheHits: 0,
+          } satisfies BatchReply);
         });
       return true;
     }
@@ -182,6 +228,17 @@ export default defineBackground(() => {
       return true;
     }
 
+    // ─── Finish adding a site (popup survived the permission prompt) ──
+    if (message.type === 'FINISH_ADD_SITE') {
+      finishAddSite(message.hostname as string)
+        .then(() => sendResponse({ ok: true }))
+        .catch((err) => {
+          console.error('[Site Activation] Could not finish adding site:', err);
+          sendResponse({ ok: false });
+        });
+      return true;
+    }
+
     // ─── Open the welcome / setup page (from the popup or the in-page prompt) ──
     if (message.type === 'OPEN_WELCOME') {
       openWelcomePage();
@@ -215,11 +272,23 @@ export default defineBackground(() => {
     return false;
   });
 
+  // The user said yes to Chrome's permission prompt for a site. The popup
+  // that asked has often been closed by the prompt itself, so the rest of
+  // "add this site" (save it, register its script, start it in open tabs)
+  // is finished here.
+  browser.permissions.onAdded.addListener((permissions) => {
+    completePendingSites(permissions.origins ?? []).catch((err) =>
+      console.error('[Site Activation] permissions.onAdded failed:', err)
+    );
+  });
+
   // Re-initialize providers when config changes
   browser.storage.onChanged.addListener((changes) => {
     if (changes.byokConfig || changes.preferredProvider) {
       debug('[Provider] Config changed, refreshing...');
       providerManager.refresh();
+      // The recorded failure was about the old key, model or provider
+      recordProblem(null);
     }
   });
 

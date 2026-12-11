@@ -7,6 +7,7 @@ import { debug } from '@/utils/log';
 import type { LLMProvider, DetectionResult, BatchDetectionResult, ProviderStatus } from './types';
 import type { DetectedProduct } from './types';
 import { chunk } from './batch-utils';
+import { ProviderError, toProviderError } from './errors';
 
 export class ProviderManager {
   private providers: Map<string, LLMProvider> = new Map();
@@ -58,28 +59,20 @@ export class ProviderManager {
     await this.initialize();
   }
 
-  /** Detect products using the active provider */
+  /** Detect products in one text using the active provider */
   async detectProducts(text: string): Promise<DetectionResult> {
-    const provider = this.getActiveProvider();
-    if (!provider) {
-      console.warn('[Provider] No active provider');
-      return { products: [], error: 'No AI provider available. Configure one in extension settings.' };
-    }
-
-    try {
-      return await provider.detectProducts(text);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[Provider] ${provider.id} detection failed:`, message);
-      return { products: [], error: message };
-    }
+    const batch = await this.detectProductsBatch([text]);
+    return { products: batch.results[0] ?? [], error: batch.error };
   }
 
   /**
    * Detect products in many texts, chunked to the provider's max batch size.
    * Each chunk is ONE model call. Returns product lists aligned with input.
-   * On mid-batch failure, returns partial results + error (callers should
-   * not cache entries produced after the error).
+   *
+   * A chunk fails when the provider throws OR returns an `error` (e.g. a
+   * reply that could not be parsed). Either way the result carries `error`,
+   * `errorCode` and `completed`: only the first `completed` entries are real
+   * answers, and callers must not cache or trust the rest.
    */
   async detectProductsBatch(texts: string[]): Promise<BatchDetectionResult> {
     let provider = this.getActiveProvider();
@@ -93,25 +86,52 @@ export class ProviderManager {
       console.warn('[Provider] No active provider');
       return {
         results: texts.map(() => []),
+        completed: 0,
         error: 'No AI provider available. Configure one in extension settings.',
         errorCode: 'no_provider',
       };
     }
 
     const results: DetectedProduct[][] = [];
-    try {
-      for (const group of chunk(texts, provider.maxBatchSize)) {
+    let failure: ProviderError | null = null;
+
+    for (const group of chunk(texts, provider.maxBatchSize)) {
+      try {
         const r = await provider.detectProductsBatch(group);
-        results.push(...r.results);
+        if (r.error) {
+          failure = new ProviderError(r.errorCode ?? 'unknown', r.error, r.errorVendor);
+        } else if (r.results.length !== group.length) {
+          failure = new ProviderError(
+            'bad_response',
+            `Provider returned ${r.results.length} results for ${group.length} texts`
+          );
+        } else {
+          results.push(...r.results);
+        }
+      } catch (error) {
+        failure = toProviderError(error);
       }
-      return { results };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[Provider] ${provider.id} batch detection failed:`, message);
-      // Pad to input length so callers can align results
-      while (results.length < texts.length) results.push([]);
-      return { results, error: message };
+      if (failure) break;
     }
+
+    if (!failure) return { results };
+
+    console.error(`[Provider] ${provider.id} batch detection failed:`, failure.message);
+    if (failure.code === 'no_provider') {
+      // The active provider stopped being usable (model removed, key
+      // deleted): pick again so the next request goes to one that works.
+      await this.initialize().catch(() => {});
+    }
+    const completed = results.length;
+    // Pad to input length so callers can align results
+    while (results.length < texts.length) results.push([]);
+    return {
+      results,
+      completed,
+      error: failure.message,
+      errorCode: failure.code,
+      errorVendor: failure.vendor ?? provider.name,
+    };
   }
 
   getActiveProvider(): LLMProvider | null {

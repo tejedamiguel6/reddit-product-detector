@@ -10,7 +10,9 @@
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox",
     "clean": "wxt clean",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "keywords": ["chrome-extension", "reddit", "product-detection"],
   "author": "",
@@ -25,6 +27,7 @@
   "devDependencies": {
     "@types/react": "^19.2.10",
     "@types/react-dom": "^19.2.3",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
   }
 }

@@ -612,3 +612,13 @@ h2 {
 .footer-links .link-button:hover {
   color: var(--text);
 }
+
+/* Reduced motion: no pulsing dots or sliding progress bars */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

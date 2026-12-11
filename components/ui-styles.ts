@@ -59,9 +59,20 @@ export const UI_CSS = `
 }
 
 .pd button:focus-visible,
-.pd a:focus-visible {
+.pd a:focus-visible,
+.pd-card:focus-visible {
   outline: 2px solid var(--pd-accent);
   outline-offset: 2px;
+}
+
+/* Focused by script when it opens; its contents show their own focus */
+.pd-panel:focus {
+  outline: none;
+}
+
+.pd button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 @keyframes pd-rise {
@@ -280,6 +291,25 @@ export const UI_CSS = `
   border: 1px solid var(--pd-border);
   background: transparent;
   color: var(--pd-muted) !important;
+}
+
+/* ─── Problem notice ───────────────────────────────────── */
+
+/* Bottom left, so it never covers the summary pill or panel on the right */
+.pd-notice {
+  position: fixed;
+  left: 20px;
+  bottom: 20px;
+  z-index: 2147483646;
+  width: 320px;
+  max-width: calc(100vw - 40px);
+  padding: 14px 16px;
+  background: var(--pd-bg);
+  border: 1px solid var(--pd-border);
+  border-left: 3px solid var(--pd-warn);
+  border-radius: 12px;
+  box-shadow: var(--pd-shadow);
+  animation: pd-rise 0.22s ease-out;
 }
 
 /* ─── Summary pill ─────────────────────────────────────── */
@@ -651,18 +681,17 @@ export const UI_CSS = `
   text-decoration: none;
 }
 
+/* Reduced motion: nothing the extension draws animates or slides */
 @media (prefers-reduced-motion: reduce) {
-  .pd-nudge,
-  .pd-card,
-  .pd-pill,
-  .pd-pill-count,
-  .pd-panel,
-  .pd-row-detail {
-    animation: none;
+  .pd,
+  .pd *,
+  .pd *::before,
+  .pd *::after {
+    animation: none !important;
+    transition: none !important;
   }
-  .pd-pill,
-  .pd-bar span {
-    transition: none;
+  .pd-pill:hover {
+    transform: none;
   }
 }
 `;
