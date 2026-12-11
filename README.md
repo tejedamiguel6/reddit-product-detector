@@ -17,9 +17,10 @@ Built with [WXT](https://wxt.dev/), React 19, and TypeScript.
 
 ## AI providers
 
-The extension is **bring-your-own-key (BYOK)** — no keys are bundled or shipped.
-Keys are entered in the popup and stored locally in `browser.storage.local` on
-your machine.
+Chrome's built-in, on-device AI is the default and needs no key. You can use
+your own API key instead (BYOK) — no keys are bundled or shipped. Keys are
+entered in the popup and stored locally in `browser.storage.local` on your
+machine. There is no server: the extension calls the provider directly.
 
 Supported providers:
 
@@ -43,6 +44,9 @@ npm run dev:firefox
 
 # Type-check
 npm run typecheck
+
+# Unit tests (Vitest)
+npm test
 ```
 
 ## Build
@@ -74,6 +78,7 @@ utils/
   comment-observer.ts  # watches for newly loaded comments
   *-cache.ts           # detection + product-info caching
   providers/           # LLM provider integrations (chrome-ai, byok, manager)
+tests/                 # Vitest unit tests for the pure logic
 ```
 
 ## Privacy

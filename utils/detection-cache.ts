@@ -13,7 +13,12 @@
 import type { DetectedProduct } from './providers/types';
 
 // v2: entries now include sentiment — old sentiment-less results re-detect
-const STORAGE_KEY = 'rpd_detection_cache_v2';
+// v3: earlier versions could store a failed model call as "no products"
+//     (parse failures were cached, and products without a category were
+//     dropped). Those entries look exactly like real empty results, so the
+//     whole old cache is discarded and comments are analysed again.
+const STORAGE_KEY = 'rpd_detection_cache_v3';
+const OBSOLETE_KEYS = ['rpd_detection_cache_v2', 'rpd_detection_cache_v1'];
 const MAX_ENTRIES = 800;
 const TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const PERSIST_DEBOUNCE_MS = 2000;
@@ -43,6 +48,8 @@ async function loadCache(): Promise<Map<string, CacheEntry>> {
   if (cache) return cache;
   if (!loadPromise) {
     loadPromise = (async () => {
+      // Drop caches written by older versions (see STORAGE_KEY)
+      browser.storage.local.remove(OBSOLETE_KEYS).catch(() => {});
       const stored = await browser.storage.local.get(STORAGE_KEY);
       const raw = (stored[STORAGE_KEY] || {}) as Record<string, CacheEntry>;
       const now = Date.now();

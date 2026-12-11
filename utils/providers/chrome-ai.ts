@@ -5,14 +5,9 @@
  */
 
 import type { LLMProvider, ProviderStatus, DetectionResult, BatchDetectionResult } from './types';
-import {
-  SYSTEM_PROMPT,
-  USER_PROMPT_TEMPLATE,
-  PRODUCT_DETECTION_SCHEMA,
-  BATCH_USER_PROMPT_TEMPLATE,
-  BATCH_DETECTION_SCHEMA,
-} from './prompts';
-import { parseBatchResponse, normalizeProducts } from './batch-utils';
+import { SYSTEM_PROMPT, BATCH_USER_PROMPT_TEMPLATE, BATCH_DETECTION_SCHEMA } from './prompts';
+import { parseBatchResponse } from './batch-utils';
+import { ProviderError, toProviderError, CHROME_AI_LABEL } from './errors';
 
 // Type declarations for Chrome's LanguageModel API
 // These aren't in standard TypeScript libs yet
@@ -142,7 +137,11 @@ export class ChromeAIProvider implements LLMProvider {
     if (!this.session) {
       const availability = await LanguageModel.availability();
       if (availability !== 'available') {
-        throw new Error('Chrome AI model not downloaded yet. Enable it in extension settings.');
+        throw new ProviderError(
+          'no_provider',
+          'Chrome AI model not downloaded yet. Enable it in extension settings.',
+          CHROME_AI_LABEL
+        );
       }
       this.session = await LanguageModel.create({
         initialPrompts: [
@@ -157,39 +156,26 @@ export class ChromeAIProvider implements LLMProvider {
   /** Detect products in several comments with ONE on-device model call */
   async detectProductsBatch(texts: string[]): Promise<BatchDetectionResult> {
     if (texts.length === 0) return { results: [] };
-    const session = await this.ensureSession();
-    this.promptCount++;
 
     try {
+      const session = await this.ensureSession();
+      this.promptCount++;
       const response = await session.prompt(
         BATCH_USER_PROMPT_TEMPLATE(texts),
         { responseConstraint: BATCH_DETECTION_SCHEMA }
       );
-      return parseBatchResponse(response, texts.length);
+      const parsed = parseBatchResponse(response, texts.length);
+      return parsed.error ? { ...parsed, errorVendor: CHROME_AI_LABEL } : parsed;
     } catch (error) {
       // If session is broken, destroy and retry next time
       this.destroy();
-      throw error;
+      throw toProviderError(error, CHROME_AI_LABEL);
     }
   }
 
   async detectProducts(text: string): Promise<DetectionResult> {
-    const session = await this.ensureSession();
-    this.promptCount++;
-
-    try {
-      const response = await session.prompt(
-        USER_PROMPT_TEMPLATE(text),
-        { responseConstraint: PRODUCT_DETECTION_SCHEMA }
-      );
-
-      const parsed = JSON.parse(response);
-      return { products: normalizeProducts(parsed?.products) };
-    } catch (error) {
-      // If session is broken, destroy and retry next time
-      this.destroy();
-      throw error;
-    }
+    const batch = await this.detectProductsBatch([text]);
+    return { products: batch.results[0] ?? [], error: batch.error };
   }
 
   /** Destroy the session to free resources */

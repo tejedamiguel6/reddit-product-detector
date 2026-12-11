@@ -6,6 +6,7 @@ import { debug } from '@/utils/log';
  */
 
 import type { Sentiment } from './providers/types';
+import type { DetectionErrorCode, DetectionProblem } from './providers/errors';
 
 export interface ProductMatch {
   /** The matched product name */
@@ -42,31 +43,85 @@ const MAX_PENDING = 8; // send immediately once this many are waiting
 interface PendingRequest {
   text: string;
   resolve: (products: DetectedProduct[]) => void;
+  reject: (error: DetectionError) => void;
 }
 
 let pendingRequests: PendingRequest[] = [];
 let batchTimer: ReturnType<typeof setTimeout> | null = null;
 let flushInFlight = false;
 
-// ─── "No AI ready" signal ────────────────────────────────
-// Lets the page UI offer setup once instead of silently finding nothing.
-const noProviderListeners = new Set<() => void>();
+// ─── Failures ────────────────────────────────────────────
+// A comment the AI could not analyse is NOT a comment with no products.
+// detectProducts() rejects with a DetectionError for those, so the caller
+// can leave the comment unread and come back to it.
+
+/** Thrown by detectProducts() when a comment could not be analysed */
+export class DetectionError extends Error {
+  readonly problem: DetectionProblem;
+
+  constructor(problem: DetectionProblem) {
+    super(problem.detail || problem.code);
+    this.name = 'DetectionError';
+    this.problem = problem;
+  }
+}
+
+// After a failure, detection pauses: further comments fail straight away
+// instead of each sending another request to a provider that just said no
+// (a rejected key, an empty account, a rate limit). The page UI decides
+// when to resume (see ProductDetectorApp).
+let pausedBy: DetectionProblem | null = null;
+
+const problemListeners = new Set<(problem: DetectionProblem | null) => void>();
+
+/**
+ * Subscribe to detection problems. Called with the problem when a batch
+ * fails, and with null when a later batch succeeds. Returns an unsubscribe
+ * function.
+ */
+export function onDetectionProblem(
+  listener: (problem: DetectionProblem | null) => void
+): () => void {
+  problemListeners.add(listener);
+  return () => problemListeners.delete(listener);
+}
 
 /** Subscribe to "no AI provider is ready". Returns an unsubscribe function. */
 export function onNoProvider(listener: () => void): () => void {
-  noProviderListeners.add(listener);
-  return () => noProviderListeners.delete(listener);
+  return onDetectionProblem((problem) => {
+    if (problem?.code === 'no_provider') listener();
+  });
+}
+
+/** Allow detection again after a failure paused it */
+export function resumeDetection(): void {
+  pausedBy = null;
+}
+
+function reportProblem(problem: DetectionProblem | null): void {
+  if (problem) pausedBy = problem;
+  problemListeners.forEach((listener) => listener(problem));
 }
 
 function enqueueDetection(text: string): Promise<DetectedProduct[]> {
-  return new Promise((resolve) => {
-    pendingRequests.push({ text, resolve });
+  return new Promise((resolve, reject) => {
+    pendingRequests.push({ text, resolve, reject });
     if (pendingRequests.length >= MAX_PENDING) {
       flushBatch();
     } else if (!batchTimer) {
       batchTimer = setTimeout(flushBatch, BATCH_WINDOW_MS);
     }
   });
+}
+
+/** What the background worker answers for DETECT_PRODUCTS_BATCH */
+interface BatchReply {
+  results?: DetectedProduct[][];
+  /** Per text: true when it could not be analysed */
+  failed?: boolean[];
+  error?: string;
+  errorCode?: DetectionErrorCode;
+  errorVendor?: string;
 }
 
 async function flushBatch(): Promise<void> {
@@ -79,32 +134,54 @@ async function flushBatch(): Promise<void> {
 
   const batch = pendingRequests;
   pendingRequests = [];
+
+  // Paused while these were waiting: fail them without calling the provider
+  if (pausedBy) {
+    const error = new DetectionError(pausedBy);
+    batch.forEach((req) => req.reject(error));
+    return;
+  }
+
   flushInFlight = true;
 
   try {
-    const result = await browser.runtime.sendMessage({
+    const result = (await browser.runtime.sendMessage({
       type: 'DETECT_PRODUCTS_BATCH',
       texts: batch.map((r) => r.text),
-    });
+    })) as BatchReply | undefined;
 
-    if (result?.errorCode === 'no_provider') {
-      noProviderListeners.forEach((listener) => listener());
-    } else if (result?.error) {
-      console.error('[Product Detector] Provider error:', result.error);
+    const problem: DetectionProblem | null = !result
+      ? { code: 'unknown', detail: 'No answer from the extension' }
+      : result.error
+        ? { code: result.errorCode ?? 'unknown', vendor: result.errorVendor, detail: result.error }
+        : null;
+    if (problem && problem.code !== 'no_provider') {
+      console.error('[Product Detector] Provider error:', problem.detail);
     }
 
-    const results: DetectedProduct[][] = result?.results || [];
+    const results = result?.results ?? [];
     batch.forEach((req, i) => {
-      const products = results[i] ?? [];
-      // Only cache locally on success — errors should be retryable
-      if (!result?.error) {
+      // Part of a failed batch can still have answers (from the cache, or
+      // from the chunks that ran before the failure)
+      if (problem && (result?.failed?.[i] ?? true)) {
+        req.reject(new DetectionError(problem));
+      } else {
+        const products = results[i] ?? [];
         detectionCache.set(req.text, products);
+        req.resolve(products);
       }
-      req.resolve(products);
     });
+    reportProblem(problem);
   } catch (error) {
+    // The message itself failed: the extension was reloaded or updated
+    // while this page stayed open.
     console.error('[Product Detector] Batch detection failed:', error);
-    batch.forEach((req) => req.resolve([]));
+    const problem: DetectionProblem = {
+      code: 'unknown',
+      detail: error instanceof Error ? error.message : String(error),
+    };
+    batch.forEach((req) => req.reject(new DetectionError(problem)));
+    reportProblem(problem);
   } finally {
     flushInFlight = false;
     // Drain anything that queued while we were busy
@@ -138,10 +215,12 @@ function mightContainProduct(text: string): boolean {
 /**
  * Detect product mentions in text using AI.
  * Sends text to the background service worker, which routes
- * to Chrome AI or BYOK provider. Limits concurrency to avoid lag.
+ * to Chrome AI or BYOK provider.
  *
  * @param text - The text to search for product mentions
  * @returns Promise resolving to array of detected products
+ * @throws DetectionError when the comment could not be analysed. That is
+ *   different from "no products": the caller should keep the comment unread.
  */
 export async function detectProducts(text: string): Promise<ProductMatch[]> {
   const trimmed = text.trim();
@@ -165,6 +244,8 @@ export async function detectProducts(text: string): Promise<ProductMatch[]> {
   if (cached) {
     return findProductPositions(text, cached);
   }
+
+  if (pausedBy) throw new DetectionError(pausedBy);
 
   // Queue for the next micro-batch (one model call covers many comments)
   const products = await enqueueDetection(textToAnalyze);
@@ -222,6 +303,14 @@ export function isAlreadyProcessed(element: Element): boolean {
  */
 export function markAsProcessed(element: Element): void {
   element.setAttribute('data-rpd-scanned', 'true');
+}
+
+/**
+ * Undo markAsProcessed, so a comment that could not be analysed is picked
+ * up again later
+ */
+export function unmarkAsProcessed(element: Element): void {
+  element.removeAttribute('data-rpd-scanned');
 }
 
 /**

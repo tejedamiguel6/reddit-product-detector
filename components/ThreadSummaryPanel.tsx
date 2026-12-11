@@ -8,7 +8,7 @@
  * text link, never the main action.
  */
 
-import { useContext, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PortalTargetContext } from '@/contexts/PortalTargetContext';
 import { buildSearchLinks, isPhysicalProduct, affiliateEnabled } from '@/utils/affiliate';
@@ -67,6 +67,20 @@ export function ThreadSummaryPanel({
   const [open, setOpen] = useState(false);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const pillRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  // Opening moves focus into the panel, so keyboard and screen-reader users
+  // land in it instead of having to find it at the end of the page.
+  useEffect(() => {
+    if (open) panelRef.current?.focus({ preventScroll: true });
+  }, [open]);
+
+  /** Close and put focus back on the pill that opened the panel */
+  const closePanel = () => {
+    setOpen(false);
+    pillRef.current?.focus({ preventScroll: true });
+  };
 
   if (!portalTarget || products.length === 0) return null;
 
@@ -88,6 +102,7 @@ export function ThreadSummaryPanel({
 
   const pill = (
     <button
+      ref={pillRef}
       className="pd pd-pill"
       onClick={() => setOpen(!open)}
       aria-expanded={open}
@@ -121,11 +136,13 @@ export function ThreadSummaryPanel({
 
   const panel = open && (
     <div
+      ref={panelRef}
       className="pd pd-panel"
       role="dialog"
       aria-label="What this thread recommends"
+      tabIndex={-1}
       onKeyDown={(e) => {
-        if (e.key === 'Escape') setOpen(false);
+        if (e.key === 'Escape') closePanel();
       }}
     >
       <div className="pd-panel-head">
@@ -137,7 +154,7 @@ export function ThreadSummaryPanel({
           <button className="pd-head-btn" onClick={copySummary} title="Copy this summary as text">
             {copied ? 'Copied' : 'Copy'}
           </button>
-          <button className="pd-icon-btn" onClick={() => setOpen(false)} aria-label="Close">
+          <button className="pd-icon-btn" onClick={closePanel} aria-label="Close">
             ×
           </button>
         </div>

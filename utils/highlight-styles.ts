@@ -45,6 +45,11 @@ const BASE_RULES = `
 .pd-highlight.pd-positive { text-decoration-style: solid !important; }
 .pd-highlight.pd-negative { text-decoration-style: dashed !important; }
 .pd-highlight:hover { background-color: rgba(var(--pd-hl), 0.18) !important; }
+.pd-highlight:focus-visible {
+  outline: 2px solid rgb(var(--pd-hl)) !important;
+  outline-offset: 2px !important;
+  background-color: rgba(var(--pd-hl), 0.18) !important;
+}
 @keyframes pd-arrive {
   from { background-color: rgba(var(--pd-hl), 0.34); }
   to { background-color: rgba(var(--pd-hl), 0); }

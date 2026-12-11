@@ -50,15 +50,21 @@ export async function registerSiteScript(hostname: string): Promise<void> {
   const existing = await browser.scripting.getRegisteredContentScripts({ ids: [id] });
   if (existing.length > 0) return;
 
-  await browser.scripting.registerContentScripts([
-    {
-      id,
-      matches: [originPattern(hostname)],
-      js: ['content-scripts/content.js'],
-      runAt: 'document_idle',
-      persistAcrossSessions: true,
-    },
-  ]);
+  try {
+    await browser.scripting.registerContentScripts([
+      {
+        id,
+        matches: [originPattern(hostname)],
+        js: ['content-scripts/content.js'],
+        runAt: 'document_idle',
+        persistAcrossSessions: true,
+      },
+    ]);
+  } catch (error) {
+    // Registered by another caller between the check and here: same outcome
+    if (/duplicate/i.test(String(error))) return;
+    throw error;
+  }
   debug('[Dynamic Sites] Registered content script for:', hostname);
 }
 

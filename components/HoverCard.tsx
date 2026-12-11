@@ -5,12 +5,16 @@
  * thinks (consensus bar, tally and a quote from another comment), and two
  * quiet search links. The picture is optional: without one the card shows a
  * monogram tile straight away, so it never looks broken or makes you wait.
+ *
+ * Keyboard: opened from a highlighted name with Enter or Space, the card
+ * takes focus. Tab moves through its links; Escape, or tabbing past either
+ * end, closes it and puts focus back on the name.
  */
 
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PortalTargetContext } from '@/contexts/PortalTargetContext';
-import { getCachedProductInfo, cacheProductInfo } from '@/utils/product-info-cache';
+import { getCachedImage, cacheImage } from '@/utils/product-info-cache';
 import { buildSearchLinks, affiliateEnabled, isPhysicalProduct } from '@/utils/affiliate';
 import { bestMention, verdictOf, type ThreadProduct, type Verdict } from '@/utils/thread-products';
 import { debug } from '@/utils/log';
@@ -32,6 +36,10 @@ interface HoverCardProps {
   threadProduct?: ThreadProduct | null;
   /** The comment being hovered, so the quote can come from a different one */
   commentElement?: Element | null;
+  /** Opened with the keyboard: move focus into the card */
+  autoFocus?: boolean;
+  /** Ask to close; `returnFocus` puts focus back on the highlighted name */
+  onClose?: (returnFocus: boolean) => void;
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
 }
@@ -67,6 +75,8 @@ export function HoverCard({
   sentiment,
   threadProduct,
   commentElement,
+  autoFocus,
+  onClose,
   onMouseEnter,
   onMouseLeave,
 }: HoverCardProps) {
@@ -83,34 +93,31 @@ export function HoverCard({
     setImage(null);
     setImageLoaded(false);
 
-    const cached = getCachedProductInfo(productText, category);
-    if (cached) {
-      setImage(cached.image);
-      return;
-    }
-
-    // Started inside a promise so a synchronous throw (the extension was
-    // reloaded while this page stayed open) can't take the whole UI down.
-    Promise.resolve()
-      .then(() =>
-        browser.runtime.sendMessage({
-          type: 'GET_PRODUCT_INFO',
-          name: productText,
-          category,
-          pageContext: document.title,
-        })
-      )
-      .then((data) => {
-        if (cancelled || !data?.image) return;
-        setImage(data.image);
-        // Only persist results with a picture: caching "none" would make a
-        // transient failure (no key yet, quota, timeout) stick for a week.
-        cacheProductInfo(data, category);
-        debug('[Product Detector] Cached product info for:', productText);
-      })
-      .catch((error) => {
-        console.error('[Product Detector] Failed to fetch product info:', error);
+    // Async, so a throw (the extension was reloaded while this page stayed
+    // open) becomes a rejection and can't take the whole UI down.
+    async function loadImage() {
+      const cached = await getCachedImage(productText, category);
+      if (cancelled) return;
+      if (cached) {
+        setImage(cached);
+        return;
+      }
+      const data = await browser.runtime.sendMessage({
+        type: 'GET_PRODUCT_INFO',
+        name: productText,
+        category,
+        pageContext: document.title,
       });
+      if (cancelled || !data?.image) return;
+      setImage(data.image);
+      // Only persist results with a picture: caching "none" would make a
+      // transient failure (no key yet, quota, timeout) stick for a week.
+      await cacheImage(productText, category, data.image);
+      debug('[Product Detector] Cached picture for:', productText);
+    }
+    loadImage().catch((error) => {
+      console.error('[Product Detector] Failed to fetch product info:', error);
+    });
 
     return () => {
       cancelled = true;
@@ -126,6 +133,34 @@ export function HoverCard({
     const next = fitsBelow || above < GAP ? below : above;
     setTop(Math.max(GAP, Math.min(next, window.innerHeight - height - GAP)));
   }, [anchor, threadProduct, productText]);
+
+  // Take focus once the card is placed (it is hidden, and so unfocusable,
+  // until then). preventScroll: scrolling would close the card.
+  const placed = top !== null;
+  useEffect(() => {
+    if (autoFocus && placed) cardRef.current?.focus({ preventScroll: true });
+  }, [autoFocus, placed, anchor]);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      onClose?.(true);
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const card = cardRef.current;
+    if (!card) return;
+    const stops = card.querySelectorAll<HTMLElement>('a[href], button');
+    const active = (card.getRootNode() as Document | ShadowRoot).activeElement;
+    const leavingBackward = event.shiftKey && (active === card || active === stops[0]);
+    const leavingForward = !event.shiftKey && (stops.length === 0 || active === stops[stops.length - 1]);
+    if (leavingBackward || leavingForward) {
+      // The card sits at the end of the document, far from the name it
+      // belongs to. Hand focus back so Tab continues from the name.
+      event.preventDefault();
+      onClose?.(true);
+    }
+  };
 
   if (!portalTarget) return null;
 
@@ -155,7 +190,11 @@ export function HoverCard({
     <div
       ref={cardRef}
       className="pd pd-card"
+      role="dialog"
+      aria-label={`${productText}: product details`}
+      tabIndex={-1}
       style={{ left, top: top ?? anchor.bottom + GAP, visibility: top === null ? 'hidden' : 'visible' }}
+      onKeyDown={handleKeyDown}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >

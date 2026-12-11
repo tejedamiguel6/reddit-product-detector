@@ -1,0 +1,35 @@
+/* Shared by the welcome page and the toolbar popup. Same values as the hover
+   card and summary panel (components/ui-styles.ts), so it all looks like one
+   product. */
+
+:root {
+  color-scheme: light dark;
+  --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --bg: #ffffff;
+  --raised: #f3f4f2;
+  --line: #dfe1e4;
+  --field: #85898f;
+  --ink: #1b1c1e;
+  --soft: #62666d;
+  --accent: #1f6f4f;
+  --accent-ink: #ffffff;
+  --pos: #1a8f5a;
+  --neg: #cf3b32;
+  --neu: #8a93a6;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1c1e;
+    --raised: #26272a;
+    --line: #3a3b3f;
+    --field: #7a7d83;
+    --ink: #ecedee;
+    --soft: #9a9ca1;
+    --accent: #3ecf8e;
+    --accent-ink: #0d1f17;
+    --pos: #3ecf8e;
+    --neg: #f0625a;
+    --neu: #7f8aa3;
+  }
+}
