@@ -64,6 +64,40 @@ export function App() {
   const [pageSummary, setPageSummary] = useState<PageSummary | null>(null);
   // The most recent detection failure (bad key, no credit, rate limit...)
   const [lastProblem, setLastProblem] = useState<DetectionProblem | null>(null);
+  // The check itself failed, which is not the same as "no AI set up"
+  const [statusCheckFailed, setStatusCheckFailed] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+
+  /** Ask the background which AI is in use and what state each one is in */
+  const loadProviderStatus = async () => {
+    try {
+      const result = (await browser.runtime.sendMessage({ type: 'GET_PROVIDER_STATUS' })) as {
+        active: string | null;
+        statuses: Record<string, ProviderStatus>;
+      } | null;
+      debug('[Popup] Provider result:', JSON.stringify(result));
+      if (!result) throw new Error('No answer from the background worker');
+      setActiveProvider(result.active);
+      setStatuses(result.statuses || {});
+      setStatusCheckFailed(
+        !result.active && Object.values(result.statuses || {}).some((s) => s.status === 'error')
+      );
+    } catch (err) {
+      console.warn('[Popup] Could not get provider status:', err);
+      setStatusCheckFailed(true);
+    }
+  };
+
+  const handleRetryStatus = async () => {
+    setCheckingStatus(true);
+    try {
+      // Pick a provider afresh, then read the result
+      await browser.runtime.sendMessage({ type: 'REFRESH_PROVIDERS' }).catch(() => {});
+      await loadProviderStatus();
+    } finally {
+      setCheckingStatus(false);
+    }
+  };
 
   useEffect(() => {
     async function load() {
@@ -91,17 +125,7 @@ export function App() {
         }
 
         // Provider status — may fail if service worker is waking up
-        try {
-          const providerResult = await browser.runtime.sendMessage({ type: 'GET_PROVIDER_STATUS' });
-          debug('[Popup] Provider result:', JSON.stringify(providerResult));
-          if (providerResult) {
-            const pr = providerResult as { active: string | null; statuses: Record<string, ProviderStatus> };
-            setActiveProvider(pr.active);
-            setStatuses(pr.statuses || {});
-          }
-        } catch (err) {
-          console.warn('[Popup] Could not get provider status:', err);
-        }
+        await loadProviderStatus();
 
         // BYOK config from storage
         try {
@@ -157,6 +181,7 @@ export function App() {
     });
     if (result?.active) {
       setActiveProvider(result.active);
+      setStatusCheckFailed(false);
     }
     setLastProblem(null); // about the previous provider
   };
@@ -177,13 +202,7 @@ export function App() {
       setActiveProvider(result.active);
     }
 
-    // Re-fetch statuses
-    const statusResult = await browser.runtime.sendMessage({
-      type: 'GET_PROVIDER_STATUS',
-    });
-    if (statusResult) {
-      setStatuses(statusResult.statuses || {});
-    }
+    await loadProviderStatus();
 
     setLastProblem(null); // about the previous key or model
     setBYOKSaved(true);
@@ -199,6 +218,7 @@ export function App() {
 
       if (result?.active) {
         setActiveProvider(result.active);
+        setStatusCheckFailed(false);
       }
       if (result?.status) {
         setStatuses((prev) => ({ ...prev, 'chrome-ai': result.status }));
@@ -318,7 +338,15 @@ export function App() {
     detail: string;
     topPick?: string;
     needsSetup?: boolean;
+    canRetry?: boolean;
   } => {
+    if (statusCheckFailed) {
+      return {
+        title: "Couldn't check the AI",
+        detail: 'Product Detector could not tell whether the AI is ready.',
+        canRetry: true,
+      };
+    }
     if (!activeProvider) {
       return {
         title: 'Not set up yet',
@@ -393,7 +421,17 @@ export function App() {
             Finish setup
           </button>
         )}
-        {!status.needsSetup && currentHostname && !isCurrentSiteAdded && (
+        {status.canRetry && (
+          <button
+            type="button"
+            className="button"
+            onClick={handleRetryStatus}
+            disabled={checkingStatus}
+          >
+            {checkingStatus ? 'Checking…' : 'Try again'}
+          </button>
+        )}
+        {!status.needsSetup && !status.canRetry && currentHostname && !isCurrentSiteAdded && (
           <button type="button" className="button" onClick={handleAddCurrentSite}>
             Add {currentHostname}
           </button>
@@ -458,7 +496,9 @@ export function App() {
               ? "Chrome's built-in"
               : activeProvider === 'byok'
                 ? 'Your API key'
-                : 'Not set up'}
+                : statusCheckFailed
+                  ? 'Unknown'
+                  : 'Not set up'}
           </span>
         </summary>
 

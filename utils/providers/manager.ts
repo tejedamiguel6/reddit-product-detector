@@ -147,7 +147,13 @@ export class ProviderManager {
   async getAllStatuses(): Promise<Record<string, ProviderStatus>> {
     const statuses: Record<string, ProviderStatus> = {};
     for (const [id, provider] of this.providers) {
-      statuses[id] = await provider.checkStatus();
+      // One provider failing its check must not hide the others
+      try {
+        statuses[id] = await provider.checkStatus();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        statuses[id] = { available: false, status: 'error', message };
+      }
     }
     return statuses;
   }

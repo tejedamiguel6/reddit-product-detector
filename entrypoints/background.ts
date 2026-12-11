@@ -163,12 +163,19 @@ export default defineBackground(() => {
 
     // ─── Provider status for popup/settings UI ─────────────
     if (message.type === 'GET_PROVIDER_STATUS') {
-      ready.then(() => providerManager.getAllStatuses()).then((statuses) => {
-        sendResponse({
-          active: providerManager.getActiveProviderId(),
-          statuses,
+      ready
+        .then(() => providerManager.getAllStatuses())
+        .then((statuses) => {
+          sendResponse({
+            active: providerManager.getActiveProviderId(),
+            statuses,
+          });
+        })
+        .catch((err) => {
+          // Always answer: the popup waits for this before it draws anything
+          console.error('[Provider] Status check failed:', err);
+          sendResponse(null);
         });
-      });
       return true;
     }
 

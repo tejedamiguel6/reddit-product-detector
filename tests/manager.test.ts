@@ -218,3 +218,19 @@ describe('ProviderManager.detectProducts', () => {
     expect(out.error).toBe('Your credit balance is too low');
   });
 });
+
+describe('ProviderManager.getAllStatuses', () => {
+  it('still reports the other providers when one fails its check', async () => {
+    const broken = fakeProvider(echo, { id: 'chrome-ai' });
+    const manager = await managerWith(fakeProvider(echo, { id: 'byok' }));
+    broken.checkStatus = async () => {
+      throw new Error('storage unavailable');
+    };
+    manager.register(broken);
+
+    expect(await manager.getAllStatuses()).toEqual({
+      byok: { available: true, status: 'ready' },
+      'chrome-ai': { available: false, status: 'error', message: 'storage unavailable' },
+    });
+  });
+});
