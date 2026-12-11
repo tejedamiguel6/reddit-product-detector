@@ -1,8 +1,9 @@
 /**
- * Simple script to generate placeholder PNG icons.
- * Run with: node scripts/generate-icons.js
+ * Draws the extension icon: a comment with a tick in it, "this is what the
+ * comments recommend". Run with: node scripts/generate-icons.js
  *
- * For production, replace these with properly designed icons.
+ * The shape is described as geometry rather than kept as an image, so each
+ * size is drawn at its own resolution and no image library is needed.
  */
 
 import fs from 'fs';
@@ -55,57 +56,88 @@ function createChunk(type, data) {
   return Buffer.concat([length, typeBuffer, data, crcBuffer]);
 }
 
-function createPNG(size) {
-  // Create image data - orange circle on transparent background
-  const rawData = [];
-  const center = size / 2;
-  const radius = size / 2 - 1;
+// Same green as a "recommended" underline (assets/theme.css --pos)
+const GREEN = [26, 143, 90];
+const WHITE = [255, 255, 255];
+const SAMPLES = 8; // per axis, per pixel, for smooth edges
 
-  for (let y = 0; y < size; y++) {
-    rawData.push(0); // Filter byte for each row
-    for (let x = 0; x < size; x++) {
-      const dist = Math.sqrt((x - center) ** 2 + (y - center) ** 2);
-      if (dist <= radius) {
-        // Reddit orange: #FF4500
-        rawData.push(255, 69, 0, 255);
-      } else {
-        // Transparent
-        rawData.push(0, 0, 0, 0);
+// Coordinates below are fractions of the icon, 0..1 from the top left
+
+function inRoundedRect(x, y, left, top, right, bottom, radius) {
+  if (x < left || x > right || y < top || y > bottom) return false;
+  const dx = Math.max(left + radius - x, 0, x - (right - radius));
+  const dy = Math.max(top + radius - y, 0, y - (bottom - radius));
+  return dx * dx + dy * dy <= radius * radius;
+}
+
+function inTriangle(x, y, [a, b, c]) {
+  const side = (p, q) => (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]);
+  const s = [side(a, b), side(b, c), side(c, a)];
+  return s.every((v) => v >= 0) || s.every((v) => v <= 0);
+}
+
+function nearLine(x, y, [x1, y1], [x2, y2], halfWidth) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(x - x1 - t * dx, y - y1 - t * dy) <= halfWidth;
+}
+
+/** Colour at a point, or null where the icon is transparent */
+function colorAt(x, y, tick) {
+  if (!inRoundedRect(x, y, 0, 0, 1, 1, 0.22)) return null;
+  const [start, corner, end] = [[0.345, 0.43], [0.46, 0.545], [0.665, 0.315]];
+  if (nearLine(x, y, start, corner, tick) || nearLine(x, y, corner, end, tick)) return GREEN;
+  const inBubble =
+    inRoundedRect(x, y, 0.17, 0.17, 0.83, 0.69, 0.12) ||
+    inTriangle(x, y, [[0.27, 0.6], [0.27, 0.88], [0.55, 0.68]]);
+  return inBubble ? WHITE : GREEN;
+}
+
+function createPNG(size) {
+  // The Chrome Web Store wants a clear margin around the 128px icon
+  const margin = size === 128 ? 16 : 0;
+  const art = size - margin * 2;
+  // A slightly bolder tick where there are few pixels to show it
+  const tick = size <= 32 ? 0.056 : 0.045;
+
+  const rows = [];
+  for (let py = 0; py < size; py++) {
+    const row = Buffer.alloc(1 + size * 4); // leading 0 = no PNG filter
+    for (let px = 0; px < size; px++) {
+      const sum = [0, 0, 0];
+      let hits = 0;
+      for (let i = 0; i < SAMPLES * SAMPLES; i++) {
+        const x = (px + ((i % SAMPLES) + 0.5) / SAMPLES - margin) / art;
+        const y = (py + (Math.floor(i / SAMPLES) + 0.5) / SAMPLES - margin) / art;
+        const color = colorAt(x, y, tick);
+        if (!color) continue;
+        hits++;
+        color.forEach((v, c) => (sum[c] += v));
       }
+      if (hits === 0) continue;
+      sum.forEach((v, c) => (row[1 + px * 4 + c] = Math.round(v / hits)));
+      row[1 + px * 4 + 3] = Math.round((hits / (SAMPLES * SAMPLES)) * 255);
     }
+    rows.push(row);
   }
 
-  const compressed = zlib.deflateSync(Buffer.from(rawData), { level: 9 });
-
-  // PNG signature
-  const header = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-
-  // IHDR chunk
-  const ihdrData = Buffer.alloc(13);
-  ihdrData.writeUInt32BE(size, 0); // width
-  ihdrData.writeUInt32BE(size, 4); // height
-  ihdrData.writeUInt8(8, 8); // bit depth
-  ihdrData.writeUInt8(6, 9); // color type (RGBA)
-  ihdrData.writeUInt8(0, 10); // compression
-  ihdrData.writeUInt8(0, 11); // filter
-  ihdrData.writeUInt8(0, 12); // interlace
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header[8] = 8; // bits per channel
+  header[9] = 6; // RGBA
 
   return Buffer.concat([
-    header,
-    createChunk('IHDR', ihdrData),
-    createChunk('IDAT', compressed),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    createChunk('IHDR', header),
+    createChunk('IDAT', zlib.deflateSync(Buffer.concat(rows))),
     createChunk('IEND', Buffer.alloc(0)),
   ]);
 }
 
-// Generate icons
-const sizes = [16, 48, 128];
-
-for (const size of sizes) {
-  const png = createPNG(size);
-  const filePath = path.join(iconsDir, `icon-${size}.png`);
-  fs.writeFileSync(filePath, png);
-  console.log(`Created ${filePath}`);
+for (const size of [16, 32, 48, 128]) {
+  const file = path.join(iconsDir, `icon-${size}.png`);
+  fs.writeFileSync(file, createPNG(size));
+  console.log(`Wrote ${path.relative(process.cwd(), file)}`);
 }
-
-console.log('\nPlaceholder icons created! Replace with proper icons for production.');

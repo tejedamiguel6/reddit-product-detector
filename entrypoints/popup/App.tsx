@@ -368,7 +368,10 @@ export function App() {
   return (
     <div className="popup">
       <header className="head">
-        <p className="brand">Product Detector</p>
+        <p className="brand">
+          <img src="/assets/icons/icon-48.png" alt="" width={16} height={16} />
+          Product Detector
+        </p>
         {/* What is happening on the page in this tab */}
         <div role="status">
           <h1>{status.title}</h1>

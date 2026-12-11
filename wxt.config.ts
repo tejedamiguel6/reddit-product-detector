@@ -36,6 +36,7 @@ export default defineConfig({
     optional_host_permissions: ["*://*/*"],
     icons: {
       16: "assets/icons/icon-16.png",
+      32: "assets/icons/icon-32.png",
       48: "assets/icons/icon-48.png",
       128: "assets/icons/icon-128.png",
     },
@@ -43,8 +44,8 @@ export default defineConfig({
       default_title: "Product Detector",
       default_icon: {
         16: "assets/icons/icon-16.png",
+        32: "assets/icons/icon-32.png",
         48: "assets/icons/icon-48.png",
-        128: "assets/icons/icon-48.png",
       },
     },
   },

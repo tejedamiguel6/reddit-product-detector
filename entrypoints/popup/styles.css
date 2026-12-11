@@ -39,6 +39,9 @@ select {
 }
 
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin-bottom: 10px;
   font-size: 13px;
   color: var(--soft);

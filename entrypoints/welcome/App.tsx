@@ -104,7 +104,10 @@ export function App() {
     <main>
       <div className="hero">
         <div className="wrap">
-          <p className="brand">Product Detector</p>
+          <p className="brand">
+            <img src="/assets/icons/icon-48.png" alt="" width={24} height={24} />
+            Product Detector
+          </p>
           <header className="intro">
             <div>
               <h1>See what a thread actually recommends</h1>
