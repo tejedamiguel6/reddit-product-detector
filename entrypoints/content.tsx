@@ -2,6 +2,7 @@ import { debug } from '@/utils/log';
 import ReactDOM from 'react-dom/client';
 import { PortalTargetContext } from '@/contexts/PortalTargetContext';
 import { ProductDetectorApp } from '@/components/ProductDetectorApp';
+import { removeLegacyPageCache } from '@/utils/product-info-cache';
 import { isCurrentSiteEnabled, getCurrentSiteConfig } from '@/utils/site-settings';
 
 /**
@@ -38,6 +39,9 @@ export default defineContentScript({
 
   async main(ctx) {
     debug('[Product Detector] Content script starting for:', window.location.hostname);
+
+    // Even where the extension is switched off: the leftovers are still there
+    removeLegacyPageCache();
 
     // The UI while this site is switched on, null while it is off
     let ui: { remove: () => void } | null = null;

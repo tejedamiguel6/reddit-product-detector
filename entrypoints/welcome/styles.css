@@ -196,6 +196,11 @@ h1 {
   font: inherit;
 }
 
+.key-notice {
+  grid-column: 1 / -1;
+  line-height: 1.45;
+}
+
 .key-form .button {
   grid-column: 1 / -1;
   padding-block: 9px;

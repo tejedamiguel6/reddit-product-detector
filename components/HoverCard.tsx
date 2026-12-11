@@ -14,7 +14,7 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PortalTargetContext } from '@/contexts/PortalTargetContext';
-import { getCachedProductInfo, cacheProductInfo } from '@/utils/product-info-cache';
+import { getCachedImage, cacheImage } from '@/utils/product-info-cache';
 import { buildSearchLinks, affiliateEnabled, isPhysicalProduct } from '@/utils/affiliate';
 import { bestMention, verdictOf, type ThreadProduct, type Verdict } from '@/utils/thread-products';
 import { debug } from '@/utils/log';
@@ -93,34 +93,31 @@ export function HoverCard({
     setImage(null);
     setImageLoaded(false);
 
-    const cached = getCachedProductInfo(productText, category);
-    if (cached) {
-      setImage(cached.image);
-      return;
-    }
-
-    // Started inside a promise so a synchronous throw (the extension was
-    // reloaded while this page stayed open) can't take the whole UI down.
-    Promise.resolve()
-      .then(() =>
-        browser.runtime.sendMessage({
-          type: 'GET_PRODUCT_INFO',
-          name: productText,
-          category,
-          pageContext: document.title,
-        })
-      )
-      .then((data) => {
-        if (cancelled || !data?.image) return;
-        setImage(data.image);
-        // Only persist results with a picture: caching "none" would make a
-        // transient failure (no key yet, quota, timeout) stick for a week.
-        cacheProductInfo(data, category);
-        debug('[Product Detector] Cached product info for:', productText);
-      })
-      .catch((error) => {
-        console.error('[Product Detector] Failed to fetch product info:', error);
+    // Async, so a throw (the extension was reloaded while this page stayed
+    // open) becomes a rejection and can't take the whole UI down.
+    async function loadImage() {
+      const cached = await getCachedImage(productText, category);
+      if (cancelled) return;
+      if (cached) {
+        setImage(cached);
+        return;
+      }
+      const data = await browser.runtime.sendMessage({
+        type: 'GET_PRODUCT_INFO',
+        name: productText,
+        category,
+        pageContext: document.title,
       });
+      if (cancelled || !data?.image) return;
+      setImage(data.image);
+      // Only persist results with a picture: caching "none" would make a
+      // transient failure (no key yet, quota, timeout) stick for a week.
+      await cacheImage(productText, category, data.image);
+      debug('[Product Detector] Cached picture for:', productText);
+    }
+    loadImage().catch((error) => {
+      console.error('[Product Detector] Failed to fetch product info:', error);
+    });
 
     return () => {
       cancelled = true;

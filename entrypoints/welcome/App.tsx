@@ -9,6 +9,12 @@ import { affiliateEnabled, BUY_ME_A_COFFEE_URL, SUBSTACK_URL } from '@/utils/aff
 
 type KeyProvider = 'openai' | 'anthropic' | 'google';
 
+const VENDOR_NAMES: Record<KeyProvider, string> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+};
+
 /** What the setup card should show */
 type SetupState =
   | { kind: 'checking' }
@@ -141,6 +147,10 @@ export function App() {
                     aria-label="API key"
                     autoComplete="off"
                   />
+                  <p className="key-notice">
+                    With your own key, the text of comments on sites you've switched on is sent to{' '}
+                    {VENDOR_NAMES[keyProvider]}, which bills you directly.
+                  </p>
                   <button className="button" onClick={handleSaveKey} disabled={!apiKey.trim()}>
                     Save key
                   </button>
@@ -148,7 +158,7 @@ export function App() {
                 <p className="setup-note" role="status">
                   {keySaved
                     ? 'Key saved. Change it any time from the toolbar icon.'
-                    : 'Stored only in this browser. The provider bills you directly.'}
+                    : 'The key is stored only in this browser.'}
                 </p>
               </details>
             </div>

@@ -39,6 +39,12 @@ type BYOKConfig = {
   model?: string;
 };
 
+const VENDOR_NAMES: Record<BYOKConfig['provider'], string> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+};
+
 export function App() {
   const [sites, setSites] = useState<SiteConfig[]>([]);
   const [loading, setLoading] = useState(true);
@@ -520,6 +526,10 @@ export function App() {
             placeholder={`Model: ${DEFAULT_MODELS[byokProvider]}`}
             aria-label="Model name (optional)"
           />
+          <p className="key-notice">
+            With your own key, the text of comments on sites you've switched on is sent to{' '}
+            {VENDOR_NAMES[byokProvider]}, which bills you directly.
+          </p>
           <button
             type="button"
             className="button button-small"

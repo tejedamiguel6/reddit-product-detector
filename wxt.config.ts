@@ -26,7 +26,9 @@ export default defineConfig({
   },
   manifest: {
     name: "Product Detector",
-    description: "AI-powered product detection for forums and discussion sites",
+    // Also the summary on the Chrome Web Store (132 characters max)
+    description:
+      "See which products a thread actually recommends. Underlines products in Reddit and forum comments and tallies for and against.",
     // activeTab (not "tabs"): grants the popup access to the current tab's URL
     // only when the user clicks the extension — no "read browsing history" warning.
     // scripting: needed to register content scripts for user-added sites.
